@@ -12,15 +12,18 @@ android {
         applicationId = "com.sofia.stemstudio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.2.2-preview"
+        ndk { abiFilters += "arm64-v8a" }
+        versionCode = 5
+        versionName = "0.3.0-mega53-preview"
     }
 
     buildTypes {
         getByName("debug") {
-            applicationIdSuffix = ".preview"
+            applicationIdSuffix = ".mega53"
         }
     }
+
+    androidResources { noCompress += listOf("onnx", "tflite") }
 
     buildFeatures {
         compose = true
@@ -38,6 +41,7 @@ android {
 dependencies {
     testImplementation("junit:junit:4.13.2")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.26.0")
+    implementation("com.google.ai.edge.litert:litert:1.4.0")
     implementation("androidx.documentfile:documentfile:1.1.0")
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.activity:activity-compose:1.9.3")

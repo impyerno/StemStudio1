@@ -17,113 +17,176 @@ import kotlin.math.*
 data class SeparationResult(val stems: List<File>, val usedModel: String?, val frames: Int)
 
 object StemSeparator {
-    const val RATE = 44100
-    const val WINDOW = 343980
-    private const val OVERLAP = WINDOW / 4
-    private const val STEP = WINDOW - OVERLAP
-    private const val MODEL = "htdemucs_6s_fp16weights.onnx"
-    val names = listOf("drums", "bass", "other", "vocals", "guitar", "piano")
-
-    // One independent engine: no Activity or UI state. Outputs sample-aligned stereo WAVs.
-    fun separateToFolder(
-        context: Context, sourceAudio: File, outputDir: File,
-        progress: (Int) -> Unit = {}, cancelled: () -> Boolean = { false }, stage: (String) -> Unit = {}
-    ): SeparationResult {
-        require(outputDir.isDirectory || outputDir.mkdirs())
-        stage("Подготовка на модела")
-        val modelFile = File(context.filesDir, MODEL)
-        if (!modelFile.isFile) {
-            val part = File(context.filesDir, "$MODEL.part")
-            try {
-                context.assets.open("models/$MODEL").use { input ->
-                    part.outputStream().use { input.copyTo(it) }
-                }
-                check(part.renameTo(modelFile)) { "Не може да се запише моделът." }
-            } finally { part.delete() }
+    const val RATE=44100
+    val names=MegaCatalog.titles.keys.toList()
+    private fun sessionOptions()=OrtSession.SessionOptions().apply {
+        setIntraOpNumThreads(2);setInterOpNumThreads(1);setCPUArenaAllocator(false);setMemoryPatternOptimization(false)
+    }
+    private fun buf(n:Int)=ByteBuffer.allocateDirect(n*4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+    private fun checkMemory(context:Context,initial:Boolean=false) {
+        val am=requireNotNull(context.getSystemService(android.app.ActivityManager::class.java))
+        val info=android.app.ActivityManager.MemoryInfo();am.getMemoryInfo(info)
+        if((initial && info.availMem<1000L*1024*1024) || (info.lowMemory && info.availMem<300L*1024*1024))
+            error("Недостатъчна свободна RAM (${info.availMem/1048576} MB). Затвори ненужните приложения и опитай отново.")
+    }
+    private fun checkedAsset(context:Context, name:String, manifest:org.json.JSONObject):File {
+        require(name=="encoder" || name=="encoder_mid" || name=="encoder_large" || MegaCatalog.titles.containsKey(name))
+        val meta=manifest.getJSONObject("models").getJSONObject(name)
+        val dir=File(context.cacheDir,"mega53-v03").apply{mkdirs()}
+        val file=File(dir,"$name.onnx")
+        val expected=meta.getLong("size");val sha=meta.getString("sha256")
+        fun checksum(f:File):String {
+            val md=java.security.MessageDigest.getInstance("SHA-256")
+            f.inputStream().buffered().use { input -> val bytes=ByteArray(65536);while(true){val n=input.read(bytes);if(n<0)break;md.update(bytes,0,n)} }
+            return md.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
         }
-        check(modelFile.length() > 100_000_000L) { "Липсва работещ AI модел." }
-        val raw = File(outputDir, "input.pcm.tmp")
-        val created = mutableListOf<StereoWavSink>()
+        if(file.length()==expected && checksum(file)==sha)return file
+        val tmp=File(dir,"$name.part")
         try {
-            stage("Декодиране на аудиото")
-            val format = decodePcm(sourceAudio, raw, cancelled)
-            val sourceFrames = raw.length() / (2 * format.channels)
-            check(sourceFrames > 0) { "Грешка при декодиране." }
-            val total = (sourceFrames * RATE / format.rate).toInt()
-            require(total > 0) { "Празен запис." }
-            require(total <= RATE * 60 * 20) { "Максимална дължина: 20 минути." }
-            val files = names.mapIndexed { i,name -> File(outputDir, "stem_%02d_%s.wav".format(i+1, name)) }
-            files.forEach { created.add(StereoWavSink(it)) }
-            val env = OrtEnvironment.getEnvironment()
-            OrtSession.SessionOptions().use { opts ->
-                opts.setIntraOpNumThreads(2)
-                opts.setInterOpNumThreads(1)
-                opts.setCPUArenaAllocator(false)
-                opts.setMemoryPatternOptimization(false)
-                stage("Зареждане на AI модела")
-                env.createSession(modelFile.absolutePath, opts).use { session ->
-                    check(session.inputNames.contains("mix") && session.outputNames.contains("stems"))
-                    val input = FloatArray(2 * WINDOW)
-                    val inBuffer = ByteBuffer.allocateDirect(2 * WINDOW * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-                    val data = ByteBuffer.allocateDirect(names.size * 2 * WINDOW * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
-                    OnnxTensor.createTensor(env, inBuffer, longArrayOf(1,2,WINDOW.toLong())).use { tensor ->
-                    OnnxTensor.createTensor(env, data, longArrayOf(1,names.size.toLong(),2,WINDOW.toLong())).use { output ->
-                    val tails = Array(names.size) { FloatArray(2 * OVERLAP) }
-                    val energy = DoubleArray(names.size)
-                    RandomAccessFile(raw, "r").use { raf ->
-                        var start = 0
-                        var first = true
-                        while (start < total) {
-                            if (cancelled()) throw InterruptedException("Отказано.")
-                            val count = min(WINDOW, total-start)
-                            readResampledWindow(raf, format, sourceFrames, start, count, input)
-                            val last = start + WINDOW >= total
-                            val emit = if (last) count else STEP
-                            inBuffer.clear(); inBuffer.put(input); inBuffer.rewind()
-                            stage("AI блок ${start / STEP + 1} от ${1 + (max(0,total-WINDOW) + STEP - 1) / STEP}")
-                            session.run(mapOf("mix" to tensor), mapOf("stems" to output)).use { _ ->
-                                    stage("Запис на пистите")
-                                    for (s in names.indices) {
-                                        val offset=s*2*WINDOW
-                                        val pcm=ShortArray(emit*2)
-                                        for(i in 0 until emit) {
-                                            val alpha=if(!first && i<OVERLAP) i.toFloat()/OVERLAP else 1f
-                                            for(c in 0..1) {
-                                                val fresh=data.get(offset+c*WINDOW+i)
-                                                check(fresh.isFinite()) { "Невалиден AI резултат." }
-                                                val sample=if(!first && i<OVERLAP) tails[s][c*OVERLAP+i]*(1f-alpha)+fresh*alpha else fresh
-                                                energy[s]+=sample.toDouble()*sample
-                                                pcm[2*i+c]=(sample.coerceIn(-1f, 0.999969f)*32768f).roundToInt().toShort()
-                                            }
-                                        }
-                                        created[s].append(pcm)
-                                        if(!last) for(c in 0..1) for(i in 0 until OVERLAP)
-                                            tails[s][c*OVERLAP+i]=data.get(offset+c*WINDOW+STEP+i)
-                                    }
-                            }
-                            progress(((start+emit).toLong()*100/total).toInt())
-                            first=false
-                            if(last) break
-                            start+=STEP
-                        }
-                    }
-                    created.forEach { it.close() }
-                    // Drop only effectively silent estimated stems. "Other" remains a residual,
-                    // not a claim that arbitrary instruments have been separately identified.
-                    val rms=energy.map { sqrt(it/(2.0*total)) }
-                    val peak=rms.maxOrNull() ?: 0.0
-                    check(peak>1e-7) { "Няма открит звуков сигнал." }
-                    val accepted=files.filterIndexed { i,_ -> rms[i] >= max(1e-6, peak*0.001) }
-                    check(accepted.isNotEmpty())
-                    return SeparationResult(accepted, "HT-Demucs 6s", total)
-                    }
-                    }
+            context.assets.open("mega/$name.onnx").use{input->tmp.outputStream().use{output->input.copyTo(output)}}
+            check(tmp.length()==expected && checksum(tmp)==sha){"Повреден модел $name"}
+            if(file.exists())file.delete()
+            check(tmp.renameTo(file))
+            return file
+        } finally {tmp.delete()}
+    }
+    private fun detect(context:Context,raw:File,format:PcmFormat,sourceFrames:Long,cancelled:()->Boolean):Map<String,Float> {
+        val labels=context.assets.open("mega/yamnet_label_list.txt").bufferedReader().use{it.readLines()}
+        require(labels.size==521)
+        val file=File(context.cacheDir,"yamnet-v1.tflite")
+        if(file.length()!=4126810L)context.assets.open("mega/yamnet.tflite").use{input->file.outputStream().use{input.copyTo(it)}}
+        val options=org.tensorflow.lite.Interpreter.Options().setNumThreads(2)
+        val max=FloatArray(labels.size); val frame=FloatArray(15600);val output=Array(1){FloatArray(521)}
+        val stereo=FloatArray(31200)
+        org.tensorflow.lite.Interpreter(file,options).use { interpreter->
+            val total=(sourceFrames*16000/format.rate).toInt()
+            RandomAccessFile(raw,"r").use{r->
+                var start=0
+                while(start<total){
+                    if(cancelled())throw InterruptedException("Отказано.")
+                    readWindow(r,format,sourceFrames,start,min(15600,total-start),stereo,16000,15600)
+                    for(i in frame.indices)frame[i]=(stereo[i]+stereo[15600+i])*0.5f
+                    interpreter.run(frame,output)
+                    for(i in max.indices)if(output[0][i].isFinite())max[i]=maxOf(max[i],output[0][i])
+                    start+=7800
                 }
             }
-        } catch(t: Throwable) {
-            created.forEach { runCatching { it.close() } }
-            throw t
-        } finally { raw.delete() }
+        }
+        return labels.zip(max.toList()).toMap()
+    }
+    @Synchronized
+    fun separateToFolder(context: Context, sourceAudio: File, outputDir: File,
+        progress:(Int)->Unit={},cancelled:()->Boolean={false},stage:(String)->Unit={},manual:Set<String> = emptySet()):SeparationResult {
+        require(outputDir.isDirectory || outputDir.mkdirs());checkMemory(context,true)
+        val manifest=context.assets.open("mega/manifest.json").bufferedReader().use{org.json.JSONObject(it.readText())}
+        check(manifest.getInt("samples")==44032 && manifest.getInt("frames")==87)
+        val am=requireNotNull(context.getSystemService(android.app.ActivityManager::class.java));val mem=android.app.ActivityManager.MemoryInfo();am.getMemoryInfo(mem)
+        val canUseLarger=!File(context.cacheDir,"mega-force-small").exists()
+        val large=canUseLarger && mem.availMem>=2350L*1024*1024 && manifest.getJSONObject("models").has("encoder_large")
+        val mid=canUseLarger && !large && mem.availMem>=1900L*1024*1024 && manifest.getJSONObject("models").has("encoder_mid")
+        val WINDOW=if(large)88064 else if(mid)66048 else 44032;val OVERLAP=WINDOW/4;val STEP=WINDOW-OVERLAP;val spectrum=MegaSpectrum(WINDOW)
+        check(manifest.getJSONObject("models").length()>=54){"Непълен пакет с 53 инструмента."}
+        val raw=File(outputDir,"input.pcm.tmp");val original=File(outputDir,"reference.wav")
+        val created=mutableListOf<StereoWavSink>()
+        try {
+            stage("Декодиране на аудиото")
+            val format=decodePcm(sourceAudio,raw,cancelled);val sourceFrames=raw.length()/(2*format.channels)
+            require(sourceFrames>0){"Празен запис."};val total=(sourceFrames*RATE/format.rate).toInt()
+            require(total>0 && total<=RATE*60*20){"Максимална дължина: 20 минути."}
+            check(outputDir.usableSpace > total.toLong()*4*2){"Няма достатъчно място за WAV пистите."}
+            stage("Разпознаване на инструменти (локално)")
+            val scores=detect(context,raw,format,sourceFrames,cancelled)
+            val selected=MegaCatalog.choose(scores,manual)
+            if(selected.isEmpty())error("Не открих уверено инструмент. Избери един или повече ръчно от 53-те вида.")
+            check(outputDir.usableSpace>total.toLong()*4*(selected.size+3)){"Няма място за ${selected.size} WAV писти."}
+            stage("Избрани: "+selected.joinToString(", "){MegaCatalog.titles.getValue(it)})
+            val encoder=checkedAsset(context,if(large)"encoder_large" else if(mid)"encoder_mid" else "encoder",manifest)
+            val heads=selected.map{if(cancelled())throw InterruptedException("Отказано.");checkedAsset(context,it,manifest)}
+            val files=selected.map{File(outputDir,"mega_$it.wav")};files.forEach{created.add(StereoWavSink(it))}
+            val tails=Array(selected.size){FloatArray(2*OVERLAP)};val energies=DoubleArray(selected.size);var sourceEnergy=0.0
+            val env=OrtEnvironment.getEnvironment();val input=FloatArray(2*WINDOW);val inBuf=buf(spectrum.frames*MegaSpectrum.WIDTH);val latent=buf(spectrum.latent);val mask=buf(spectrum.frames*MegaSpectrum.WIDTH)
+            StereoWavSink(original).use { originalSink ->
+              sessionOptions().use{ options->
+                stage("Подготовка на AI двигател (${if(large)"2 s" else if(mid)"1,5 s" else "1 s"} блокове)")
+                env.createSession(encoder.absolutePath,options).use { enc->
+                  OnnxTensor.createTensor(env,inBuf,longArrayOf(1,spectrum.frames.toLong(),MegaSpectrum.WIDTH.toLong())).use{inputTensor->
+                    OnnxTensor.createTensor(env,latent,longArrayOf(1,spectrum.frames.toLong(),62,256)).use{latentTensor->
+                      OnnxTensor.createTensor(env,mask,longArrayOf(1,spectrum.frames.toLong(),MegaSpectrum.WIDTH.toLong())).use{maskTensor->
+                        RandomAccessFile(raw,"r").use { raf->
+                          var start=0;var first=true
+                          while(start<total){
+                            if(cancelled())throw InterruptedException("Отказано.");checkMemory(context)
+                            val count=min(WINDOW,total-start);val last=start+WINDOW>=total;val emit=if(last)count else STEP
+                            readWindow(raf,format,sourceFrames,start,count,input,RATE,WINDOW)
+                            val originalPcm=ShortArray(emit*2)
+                            for(i in 0 until emit)for(c in 0..1){val a=input[c*WINDOW+i];sourceEnergy+=a.toDouble()*a;originalPcm[2*i+c]=toPcm(a)}
+                            originalSink.append(originalPcm)
+                            val packed=spectrum.encode(input);inBuf.clear();inBuf.put(packed);inBuf.rewind()
+                            stage("AI блок ${start/STEP+1} от ${1+(max(0,total-WINDOW)+STEP-1)/STEP}: общ двигател")
+                            enc.run(mapOf("spectrogram" to inputTensor),mapOf("latent" to latentTensor)).use{}
+                            val maskArray=FloatArray(spectrum.frames*MegaSpectrum.WIDTH)
+                            // Only one independent mask head is loaded at a time; the encoder runs once per segment.
+                            for(s in selected.indices){
+                                if(cancelled())throw InterruptedException("Отказано.")
+                                stage("Писта ${s+1}/${selected.size}: ${MegaCatalog.titles.getValue(selected[s])}")
+                                sessionOptions().use{ho->env.createSession(heads[s].absolutePath,ho).use{head->
+                                    head.run(mapOf("latent" to latentTensor),mapOf("mask" to maskTensor)).use{}
+                                }}
+                                for(i in maskArray.indices){val v=mask.get(i);check(v.isFinite()){ "Невалиден AI резултат." };maskArray[i]=v}
+                                val audio=spectrum.decode(packed,maskArray);val pcm=ShortArray(emit*2)
+                                for(i in 0 until emit)for(c in 0..1){
+                                    val fresh=audio[c*WINDOW+i];val alpha=if(!first&&i<OVERLAP)i.toFloat()/OVERLAP else 1f
+                                    val value=if(!first&&i<OVERLAP)tails[s][c*OVERLAP+i]*(1-alpha)+fresh*alpha else fresh
+                                    check(value.isFinite());energies[s]+=value.toDouble()*value;pcm[2*i+c]=toPcm(value)
+                                }
+                                created[s].append(pcm)
+                                if(!last)for(c in 0..1)for(i in 0 until OVERLAP)tails[s][c*OVERLAP+i]=audio[c*WINDOW+STEP+i]
+                            }
+                            progress(((start+emit).toLong()*95/total).toInt());first=false
+                            if(last)break;start+=STEP
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            created.forEach{it.close()}
+            val refRms=sqrt(sourceEnergy/(2.0*total));check(refRms>1e-7){"Няма звуков сигнал."}
+            val accepted=files.filterIndexed{i,_-> sqrt(energies[i]/(2.0*total))>=max(1e-6,refRms*(if(selected[i] in manual)0.001 else 0.015))}
+            stage("Изчисляване на остатъчната писта")
+            val residual=File(outputDir,"mega_residual.wav");makeResidual(original,accepted,residual,total,cancelled)
+            progress(100)
+            return SeparationResult(accepted+residual,"Mega 53 Modular",total)
+        } finally {created.forEach{runCatching{it.close()}};raw.delete();original.delete()}
+    }
+    private fun toPcm(x:Float):Short=(x.coerceIn(-1f,.999969f)*32768f).roundToInt().toShort()
+    /** Mixture-consistent residual. If overlapping heads would overflow PCM16, all
+     * generated tracks get the same attenuation, preserving the original balance. */
+    private fun makeResidual(ref:File,stems:List<File>,out:File,total:Int,cancelled:()->Boolean){
+        fun scan(consume:(ShortArray,Array<ShortArray>)->Unit){
+            val readers=stems.map{RandomAccessFile(it,"r").apply{seek(44)}}
+            fun read(r:RandomAccessFile,n:Int):ShortArray{val b=ByteArray(n*4);r.readFully(b);val v=ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();return ShortArray(n*2){v.get(it)}}
+            try{RandomAccessFile(ref,"r").use{orig->orig.seek(44);var pos=0;while(pos<total){
+                if(cancelled())throw InterruptedException("Отказано.")
+                val n=min(4096,total-pos);consume(read(orig,n),Array(readers.size){read(readers[it],n)});pos+=n
+            }}}finally{readers.forEach{it.close()}}
+        }
+        var peak=0
+        scan{orig,parts->for(i in orig.indices){var residual=orig[i].toInt();for(p in parts)residual-=p[i].toInt();peak=max(peak,abs(residual))}}
+        val gain=min(1.0,(32760-stems.size).toDouble()/max(1,peak))
+        val scaled=if(gain<1.0)stems.map{File(it.parentFile,it.name+".scaled.tmp")} else emptyList()
+        val sinks=scaled.map{StereoWavSink(it)}
+        try{StereoWavSink(out).use{sink->scan{orig,parts->
+            val sum=IntArray(orig.size)
+            for(j in parts.indices){val pcm=if(gain<1.0)ShortArray(orig.size){(parts[j][it]*gain).roundToInt().toShort()}else parts[j]
+                for(i in sum.indices)sum[i]+=pcm[i].toInt();if(gain<1.0)sinks[j].append(pcm)}
+            val residual=ShortArray(orig.size){((orig[it]*gain).roundToInt()-sum[it]).coerceIn(-32768,32767).toShort()}
+            sink.append(residual)
+        }};sinks.forEach{it.close()}
+            for(i in scaled.indices)check(scaled[i].renameTo(stems[i])){"Не може да се завърши пистата."}
+        }finally{sinks.forEach{runCatching{it.close()}};scaled.forEach{it.delete()}}
     }
 
     private data class PcmFormat(val rate:Int, val channels:Int)
@@ -197,16 +260,16 @@ object StemSeparator {
         }
     }
 
-    private fun readResampledWindow(raf:RandomAccessFile, fmt:PcmFormat, frames:Long, start:Int, count:Int, out:FloatArray) {
+    private fun readWindow(raf:RandomAccessFile, fmt:PcmFormat, frames:Long, start:Int, count:Int, out:FloatArray, targetRate:Int, window:Int) {
         out.fill(0f)
-        val first=(start.toLong()*fmt.rate/RATE).coerceIn(0,frames-1)
-        val last=((start.toLong()+count-1)*fmt.rate/RATE+1).coerceIn(first,frames-1)
+        val first=(start.toLong()*fmt.rate/targetRate).coerceIn(0,frames-1)
+        val last=((start.toLong()+count-1)*fmt.rate/targetRate+1).coerceIn(first,frames-1)
         val bytes=ByteArray(((last-first+1)*fmt.channels*2).toInt())
         raf.seek(first*fmt.channels*2)
         raf.readFully(bytes)
         val pcm=ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
         for(i in 0 until count) {
-            val absolute=(start.toLong()+i).toDouble()*fmt.rate/RATE
+            val absolute=(start.toLong()+i).toDouble()*fmt.rate/targetRate
             val base=(floor(absolute).toLong()-first).toInt().coerceIn(0,(last-first).toInt())
             val next=min(base+1,(last-first).toInt())
             val fract=(absolute-floor(absolute)).toFloat()
@@ -214,7 +277,7 @@ object StemSeparator {
                 val chan=min(c,fmt.channels-1)
                 val a=pcm.get(base*fmt.channels+chan).toFloat()
                 val b=pcm.get(next*fmt.channels+chan).toFloat()
-                out[c*WINDOW+i]=(a+(b-a)*fract)/32768f
+                out[c*window+i]=(a+(b-a)*fract)/32768f
             }
         }
     }

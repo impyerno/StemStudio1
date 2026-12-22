@@ -1,37 +1,77 @@
-name: Build StemStudio APK
+name: Build StemStudio Mega 53 Preview
 on:
   push:
-    branches: [main, stemstudio-v02]
+    branches: [stemstudio-mega-v03]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Fetch and verify the local separation model
+      - name: Fetch and verify official MIT Mega 53 checkpoint
         run: |
-          mkdir -p app/src/main/assets/models
-          curl --fail --location https://raw.githubusercontent.com/facebookresearch/demucs/main/LICENSE -o app/src/main/assets/models/DEMUCS_LICENSE.txt
-          curl --fail --location --retry 3 'https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx' -o app/src/main/assets/models/htdemucs_6s_fp16weights.onnx
-          echo '7ce55792e2231c93fbf92de95f5fd5b3a5e6c89f7db690dfd693e8f1dce56869  app/src/main/assets/models/htdemucs_6s_fp16weights.onnx' | sha256sum --check
-      - name: Test model contract on synthetic audio
+          mkdir -p model-src/models/bs_roformer app/src/main/assets/mega app/src/main/assets/licenses
+          SRC=https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/dfb586a162cf498a7e2b16ae9bf14c58d8b5ec3e
+          curl -fsSL --retry 3 "$SRC/models/bs_roformer/bs_roformer.py" -o model-src/models/bs_roformer/bs_roformer.py
+          curl -fsSL --retry 3 "$SRC/models/bs_roformer/attend.py" -o model-src/models/bs_roformer/attend.py
+          curl -fsSL "$SRC/LICENSE" -o app/src/main/assets/licenses/ZFTurbo-MIT.txt
+          curl -fsSL --retry 3 'https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.21/mvsep_mega_model_bs_roformer_53_stems.yaml' -o model-src/full.yaml
+          curl -fsSL --retry 3 'https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.21/mvsep_mega_model_bs_roformer_53_stems_v1.ckpt' -o model-src/full.ckpt
+          echo '7e198062a251587088adb91215a4f44ab59e67bd62fcc805cf54d6e7dfc51103  model-src/full.yaml' | sha256sum --check
+          echo 'c62820893bbf86d4e734f966bd142d9157cfc8bb8e79e9d8f9ea553f3ff3519f  model-src/full.ckpt' | sha256sum --check
+          curl -fsSL --retry 3 'https://huggingface.co/litert-community/MediaPipe-AudioClassifier-YAMNet/resolve/main/yamnet.tflite' -o app/src/main/assets/mega/yamnet.tflite
+          echo '4d8b4a53282dc83ef04e3e7dbc4fbc98082e34e44ed798e16c3a0cdd4c584faf  app/src/main/assets/mega/yamnet.tflite' | sha256sum --check
+          unzip -p app/src/main/assets/mega/yamnet.tflite yamnet_label_list.txt > app/src/main/assets/mega/yamnet_label_list.txt
+          curl -fsSL https://raw.githubusercontent.com/tensorflow/models/master/LICENSE -o app/src/main/assets/licenses/YAMNet-Apache-2.0.txt
+      - name: Convert shared encoder and all 53 instrument heads
         run: |
-          python -m pip install --quiet 'numpy<3' onnxruntime
-          python tools/check_model.py
-      - name: Test audio engine and build debug APK
+          pip install --quiet --index-url https://download.pytorch.org/whl/cpu 'torch==2.16.0+cpu'
+          pip install --quiet 'numpy<3' 'onnx==1.24.0' 'onnxruntime==1.26.0' 'einops==0.8.2' 'rotary-embedding-torch==0.9.2' 'beartype==0.23.1' 'PyYAML==6.0.5'
+          export PYTHONPATH="$PWD/model-src"
+          python tools/export_mega.py --config model-src/full.yaml --checkpoint model-src/full.ckpt --out app/src/main/assets/mega --verify
+          python tools/export_mega.py --config model-src/full.yaml --checkpoint model-src/full.ckpt --out model-src/mid --samples 66048 --names accordion
+          python tools/export_mega.py --config model-src/full.yaml --checkpoint model-src/full.ckpt --out model-src/large --samples 88064 --names accordion
+          cp model-src/mid/encoder.onnx app/src/main/assets/mega/encoder_mid.onnx
+          cp model-src/large/encoder.onnx app/src/main/assets/mega/encoder_large.onnx
+          python - <<'PY'
+          import hashlib,json,pathlib
+          p=pathlib.Path('app/src/main/assets/mega');f=p/'manifest.json';m=json.loads(f.read_text())
+          for name in ['encoder_mid','encoder_large']:
+              model=p/(name+'.onnx');m['models'][name]={'size':model.stat().st_size,'sha256':hashlib.sha256(model.read_bytes()).hexdigest()}
+          f.write_text(json.dumps(m,indent=2))
+          PY
+      - name: Test model pack and adaptive chunk sizes
+        run: python tools/check_mega.py app/src/main/assets/mega
+      - name: Compile app and test host audio engine
         run: gradle testDebugUnitTest assembleDebug --no-daemon
+      - name: Verify that all 53 heads are bundled
+        run: |
+          python - <<'PY'
+          import pathlib,zipfile,json
+          paths=list(pathlib.Path('app/build/outputs/apk/debug').glob('*.apk'));assert len(paths)==1
+          with zipfile.ZipFile(paths[0]) as z:
+              m=json.loads(z.read('assets/mega/manifest.json'));assert len(m['names'])==53
+              assert all('assets/mega/'+n+'.onnx' in z.namelist() for n in m['names'])
+              assert all('assets/mega/'+n+'.onnx' in z.namelist() for n in ('encoder','encoder_mid','encoder_large'))
+              assert 'assets/mega/yamnet.tflite' in z.namelist()
+          print('Complete 53-module offline APK',paths[0].stat().st_size)
+          PY
       - uses: actions/upload-artifact@v4
         with:
-          name: StemStudio-v02-debug-apk
+          name: StemStudio-Mega53-Preview-APK
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          compression-level: 0

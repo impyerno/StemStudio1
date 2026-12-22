@@ -44,7 +44,7 @@ class MainActivity: ComponentActivity() {
 
 private val titles=mapOf("drums" to "Барабани","bass" to "Бас","other" to "Други (неразделени)",
     "vocals" to "Вокал","guitar" to "Китара","piano" to "Пиано","take" to "Запис")
-private fun titleFor(f:File)=titles[f.nameWithoutExtension.substringAfterLast('_')] ?: f.nameWithoutExtension
+private fun titleFor(f:File):String { val key=f.nameWithoutExtension.removePrefix("mega_");return MegaCatalog.titles[key] ?: if(key=="residual")"Остатък (неразделено)" else titles[f.nameWithoutExtension.substringAfterLast('_')] ?: f.nameWithoutExtension }
 
 private fun getName(context:Context,uri:Uri):String {
     val n=context.contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use {
@@ -97,10 +97,12 @@ fun StemStudioScreen() {
     var incomingName by remember { mutableStateOf<String?>(null) }
     var incomingMs by remember { mutableLongStateOf(-1L) }
     val journal=remember { context.getSharedPreferences("stem_diagnostic",0) }
+    var manual by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showManual by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
     var progress by remember { mutableIntStateOf(0) }
-    var status by remember { mutableStateOf(journal.getString("pending",null)?.let { "Предишната обработка е прекъснала: $it" } ?: "Зареди песен MP3/WAV. Моделът работи локално, без облачен AI.") }
+    var status by remember { mutableStateOf(journal.getString("pending",null)?.let { "Предишната обработка е прекъснала: $it" } ?: "Зареди песен MP3/WAV. Автоматичен избор от 53 модула, без облак.") }
     var speed by remember { mutableFloatStateOf(1f) }
     var latency by remember { mutableFloatStateOf(0f) }
     var loopA by remember { mutableIntStateOf(-1) }
@@ -145,6 +147,7 @@ fun StemStudioScreen() {
 
     val importSong=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if(uri==null || playing || busy) return@rememberLauncherForActivityResult
+        val forced=manual
         busy=true;progress=0;cancel.set(false);incomingMs=-1;incomingName=null;status="Подготвям песента..."
         scope.launch {
             try {
@@ -158,14 +161,14 @@ fun StemStudioScreen() {
                     val src=File(folder,"original."+ext)
                     context.contentResolver.openInputStream(uri)?.use { input -> src.outputStream().use { input.copyTo(it) } }
                         ?: error("Файлът не може да се отвори.")
-                    val sep=StemSeparator.separateToFolder(context,src,folder,
-                        { n -> handler.post { progress=n;status="AI разделяне: "+n+"%" } },{ cancel.get() },{ stage(it) })
+                    val sep=runMegaWorker(context,src,folder,forced,cancel,
+                        { n -> handler.post { progress=n;status="AI разделяне: "+n+"%" } },{ stage(it) })
                     val pp=Project(folder,name.substringBeforeLast('.', name),sep.stems.map { MixerTrack(it,titleFor(it)) },originalMs,sep.frames.toLong()*1000/44100)
                     saveSession(context,pp)
                     pp
                 }
                 project=built;loopA=-1;loopB=-1;playPos=0;playDuration=(built.decodedMs*44100/1000).toInt()
-                status="Готово: "+built.tracks.size+" писти — HT-Demucs. Други е остатъкът, а не идентифициран инструмент."
+                status="Готово: "+built.tracks.size+" писти — Mega 53. Остатъкът съдържа неразделеното; автоматичният подбор може да пропусне инструмент."
             } catch(t:Throwable) {status=if(cancel.get())"Разделянето е прекратено." else "Разделянето не е завършено: "+(t.message ?: t.javaClass.simpleName)}
             finally {journal.edit().remove("pending").apply();incomingName=null;incomingMs=-1;busy=false}
         }
@@ -196,16 +199,28 @@ fun StemStudioScreen() {
         val p=project ?: return
         val selected=when(which) {
             "solo"->p.tracks.filter{it.solo && !it.muted}.map{it.copy(solo=false,muted=false)}
-            "instrumental"->p.tracks.filter{!it.muted && !it.recorded && !it.file.name.contains("vocals")}.map{it.copy(solo=false)}
+            "instrumental"->p.tracks.filter{!it.muted && !it.recorded && !it.file.name.contains("vocal")}.map{it.copy(solo=false)}
             else->p.tracks
         }
         if(StemMix.active(selected).isEmpty()){status=if(which=="solo")"Избери писта със Solo." else "Няма активни писти.";return}
         exportTracks=selected
         if(compressed)exportM4a.launch(p.name+"_"+which+".m4a") else exportWav.launch(p.name+"_"+which+".wav")
     }
+    if(showManual){
+        AlertDialog(onDismissRequest={showManual=false},title={Text("Допълнителни инструменти")},text={
+            Column {
+                Text("Автоматичният анализ остава включен. Отбележи инструменти, които знаеш, че присъстват. Избягвай група и нейни подвидове едновременно.")
+                LazyColumn(Modifier.heightIn(max=340.dp)){
+                    items(MegaCatalog.titles.entries.toList(), key={it.key}){entry->
+                        Row(verticalAlignment=Alignment.CenterVertically){Checkbox(checked=entry.key in manual,onCheckedChange={v->manual=if(v)manual+entry.key else manual-entry.key});Text(entry.value)}
+                    }
+                }
+            }
+        },confirmButton={TextButton(onClick={showManual=false}){Text("Готово")}},dismissButton={TextButton(onClick={manual=emptySet();showManual=false}){Text("Само автоматично")}})
+    }
     Scaffold(modifier=Modifier.fillMaxSize().safeDrawingPadding()){ insets ->
         Column(Modifier.fillMaxSize().padding(insets).padding(10.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-            Text("StemStudio",style=MaterialTheme.typography.headlineSmall)
+            Text("StemStudio Mega 53",style=MaterialTheme.typography.headlineSmall)
             Text(incomingName ?: project?.name ?: "Няма песен", style=MaterialTheme.typography.titleMedium)
             if(incomingName!=null) Text("Оригинал: "+durationText(incomingMs))
             else if(project!=null) Text("Оригинал: "+durationText(project!!.sourceMs)+" | Писти: "+durationText(project!!.decodedMs))
@@ -216,6 +231,7 @@ fun StemStudioScreen() {
                 OutlinedButton(onClick={cancel.set(true)},enabled=busy,modifier=Modifier.weight(1f)){Text("Отказ")}
                 OutlinedButton(onClick={project?.let{saveSession(context,it);status="Сесията е запазена."}},enabled=project!=null&&!busy){Text("Сесия")}
             }
+            OutlinedButton(onClick={showManual=true},enabled=!busy&&!playing,modifier=Modifier.fillMaxWidth()){Text(if(manual.isEmpty())"Автоматично • + инструмент (53)" else "Авто + ${manual.size} избрани инструмента")}
             Text("Темпо: "+(speed*100).toInt()+"% (без смяна на тоналността)")
             Slider(value=speed,onValueChange={speed=it;player.speed=it},valueRange=0.65f..1.25f,enabled=!busy)
             Row(verticalAlignment=Alignment.CenterVertically) {

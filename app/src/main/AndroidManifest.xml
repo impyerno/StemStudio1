@@ -5,8 +5,9 @@
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
 
     <application
-        android:label="StemStudio Preview"
+        android:label="StemStudio Mega 53"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <service android:name=".MegaWorkerService" android:exported="false" android:process=":separation" />
         <activity
             android:name=".MainActivity"
             android:exported="true">
