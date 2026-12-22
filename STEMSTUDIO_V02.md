@@ -5,3 +5,5 @@
 - The previous no-model duplicate-mix fallback is removed. Failure is reported explicitly.
 - Audio is kept on the phone: model inference, mix, solo, mute, pan, WAV/M4A export with the Android document picker. The playback mixer uses a common sample timeline. Synthetic contract/mixer tests are not evidence of real-song quality or phone performance.
 - Open-vocabulary instrument discovery, instrument timbre replacement, MP3 export and real-device validation are further work. Do not market the preview as arbitrary instrument separation.
+
+The debug preview uses its own application ID (com.sofia.stemstudio.preview), so it can be installed alongside the original without uninstalling it.
