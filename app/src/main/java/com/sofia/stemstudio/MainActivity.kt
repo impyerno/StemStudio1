@@ -165,7 +165,7 @@ fun StemStudioScreen() {
                     pp
                 }
                 project=built;loopA=-1;loopB=-1;playPos=0;playDuration=(built.decodedMs*44100/1000).toInt()
-                status="Готово: "+built.tracks.size+" писти — HT-Demucs. Други е остатъкът, а не идентифициран инструмент."
+                status="Готово: "+built.tracks.size+" писти — HT-Demucs Lite. Други е остатъкът, а не идентифициран инструмент."
             } catch(t:Throwable) {status=if(cancel.get())"Разделянето е прекратено." else "Разделянето не е завършено: "+(t.message ?: t.javaClass.simpleName)}
             finally {journal.edit().remove("pending").apply();incomingName=null;incomingMs=-1;busy=false}
         }
@@ -205,7 +205,7 @@ fun StemStudioScreen() {
     }
     Scaffold(modifier=Modifier.fillMaxSize().safeDrawingPadding()){ insets ->
         Column(Modifier.fillMaxSize().padding(insets).padding(10.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-            Text("StemStudio",style=MaterialTheme.typography.headlineSmall)
+            Text("StemStudio Lite",style=MaterialTheme.typography.headlineSmall)
             Text(incomingName ?: project?.name ?: "Няма песен", style=MaterialTheme.typography.titleMedium)
             if(incomingName!=null) Text("Оригинал: "+durationText(incomingMs))
             else if(project!=null) Text("Оригинал: "+durationText(project!!.sourceMs)+" | Писти: "+durationText(project!!.decodedMs))

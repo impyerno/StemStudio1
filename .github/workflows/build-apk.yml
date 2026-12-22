@@ -1,7 +1,7 @@
-name: Build StemStudio APK
+name: Build StemStudio Lite APK
 on:
   push:
-    branches: [main, stemstudio-v02]
+    branches: [stemstudio-v02-lite]
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,20 +18,40 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Fetch and verify the local separation model
+      - name: Fetch pinned native engine and verify weights
         run: |
-          mkdir -p app/src/main/assets/models
-          curl --fail --location https://raw.githubusercontent.com/facebookresearch/demucs/main/LICENSE -o app/src/main/assets/models/DEMUCS_LICENSE.txt
-          curl --fail --location --retry 3 'https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx' -o app/src/main/assets/models/htdemucs_6s_fp16weights.onnx
-          echo '7ce55792e2231c93fbf92de95f5fd5b3a5e6c89f7db690dfd693e8f1dce56869  app/src/main/assets/models/htdemucs_6s_fp16weights.onnx' | sha256sum --check
-      - name: Test model contract on synthetic audio
+          git clone https://github.com/jPaauwe/demucs-android.git native-engine
+          git -C native-engine checkout f4bc42b6c209beea2aa4a04d37c75cd06b0c90d2
+          git -C native-engine submodule update --init --recursive
+          cmp native-engine/android/kotlin/NativeEngine.kt app/src/main/java/io/github/jpaauwe/demucsengine/NativeEngine.kt
+          mkdir -p app/src/main/assets/models app/src/main/assets/licenses app/src/main/jniLibs/arm64-v8a
+          curl -fsSL --retry 3 'https://huggingface.co/adefossez/HTDemucs-6s/resolve/3c5ee475be622df764938de97e4281a7b07ffa58/5c90dfd2.safetensors' -o app/src/main/assets/models/htdemucs_6s.safetensors
+          echo 'd2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411  app/src/main/assets/models/htdemucs_6s.safetensors' | sha256sum --check
+          cp native-engine/LICENSE app/src/main/assets/licenses/DEMUCs-Android-MIT.txt
+          cp native-engine/src/demucs/LICENSE app/src/main/assets/licenses/DEMUCs-cpp-MIT.txt
+          cp native-engine/third_party/eigen/COPYING.MPL2 app/src/main/assets/licenses/Eigen-MPL2.txt
+          curl -fsSL https://raw.githubusercontent.com/facebookresearch/demucs/main/LICENSE -o app/src/main/assets/licenses/DEMUCS-MIT.txt
+      - name: Test native engine with synthetic audio
         run: |
-          python -m pip install --quiet 'numpy<3' onnxruntime
-          python tools/check_model.py
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libvulkan-dev
+          cmake -S native-engine -B native-desktop -DCMAKE_BUILD_TYPE=Release -DSDENGINE_TOOLS=ON
+          cmake --build native-desktop --target sdengine_cli -j2
+          python tools/check_native.py native-desktop/sdengine_cli app/src/main/assets/models/htdemucs_6s.safetensors
+      - name: Build native engine for ARM64 Android
+        run: |
+          NDK="$ANDROID_NDK_LATEST_HOME"
+          cmake -S native-engine -B native-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_shared -DSDENGINE_JNI=ON
+          cmake --build native-build --target sdengine_jni -j2
+          cp native-build/libsdengine_jni.so app/src/main/jniLibs/arm64-v8a/
+          cp "$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" app/src/main/jniLibs/arm64-v8a/
       - name: Test audio engine and build debug APK
         run: gradle testDebugUnitTest assembleDebug --no-daemon
+      - name: Verify native library and model in APK
+        run: |
+          unzip -l app/build/outputs/apk/debug/*.apk | grep -E 'libsdengine_jni.so|htdemucs_6s.safetensors'
       - uses: actions/upload-artifact@v4
         with:
-          name: StemStudio-v02-debug-apk
+          name: StemStudio-Lite-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error

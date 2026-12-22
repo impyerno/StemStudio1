@@ -10,3 +10,6 @@ The debug preview uses its own application ID (com.sofia.stemstudio.preview), so
 
 ### 0.2.2 Preview: first phone feedback
 OPPO device: MP3 5–7 MB and WAV 10 MB exited the app; only a very short WAV loaded. Cause not conclusively known. This revision disables native CPU arena/memory-pattern retention, reuses pinned input and output buffers, adds a durable last-stage diagnostic, displays original and decoded audio duration, and adds a one-tap per-track audition. Requires another physical device test; no performance or stability guarantee until then.
+
+### Separate Lite variant
+Uses the pinned MIT-licensed jPaauwe/demucs-android native engine with the same six-source Demucs weights. One CPU segment, two compute threads, GPU disabled for the initial test. The arm64 APK installs side by side as com.sofia.stemstudio.lite. Other remains the unresolved mixture; neither comparison app can automatically discover arbitrary instruments. The mobile device must verify actual speed, RAM use and sound quality.

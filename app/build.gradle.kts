@@ -10,15 +10,16 @@ android {
 
     defaultConfig {
         applicationId = "com.sofia.stemstudio"
-        minSdk = 26
+        minSdk = 29
         targetSdk = 35
+        ndk { abiFilters += "arm64-v8a" }
         versionCode = 4
-        versionName = "0.2.2-preview"
+        versionName = "0.2.2-lite"
     }
 
     buildTypes {
         getByName("debug") {
-            applicationIdSuffix = ".preview"
+            applicationIdSuffix = ".lite"
         }
     }
 
@@ -37,7 +38,6 @@ android {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.26.0")
     implementation("androidx.documentfile:documentfile:1.1.0")
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.activity:activity-compose:1.9.3")
