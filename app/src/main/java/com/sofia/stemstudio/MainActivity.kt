@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.media.MediaMetadataRetriever
+import java.util.Locale
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -51,9 +53,17 @@ private fun getName(context:Context,uri:Uri):String {
     return (n ?: "Песен").replace(Regex("[\\\\/:*?\\\"<>|]"),"_").take(120)
 }
 
-private data class Project(val folder:File,val name:String,val tracks:List<MixerTrack>)
+private fun durationText(ms:Long):String {
+    if(ms<0) return "неизвестно"
+    return String.format(Locale.ROOT,"%d:%02d.%01d",ms/60000,(ms/1000)%60,(ms/100)%10)
+}
+private fun sourceDuration(context:Context,uri:Uri):Long = runCatching {
+    val r=MediaMetadataRetriever()
+    try { r.setDataSource(context,uri);r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: -1L } finally { r.release() }
+}.getOrDefault(-1L)
+private data class Project(val folder:File,val name:String,val tracks:List<MixerTrack>, val sourceMs:Long=-1, val decodedMs:Long=-1)
 private fun saveSession(context:Context,p:Project) {
-    val json=JSONObject().put("name",p.name)
+    val json=JSONObject().put("name",p.name).put("sourceMs",p.sourceMs).put("decodedMs",p.decodedMs)
     val a=JSONArray()
     p.tracks.forEach { t -> a.put(JSONObject().put("file",t.file.name).put("label",t.label)
         .put("volume",t.volume.toDouble()).put("pan",t.pan.toDouble()).put("muted",t.muted).put("solo",t.solo).put("recorded",t.recorded)) }
@@ -71,7 +81,7 @@ private fun restoreSession(context:Context,root:File):Project? = runCatching {
         MixerTrack(f,s.getString("label"),s.getDouble("volume").toFloat(),s.getBoolean("muted"),
             s.getBoolean("solo"),s.getDouble("pan").toFloat(),s.optBoolean("recorded"))
     }
-    Project(p,j.getString("name"),tracks)
+    Project(p,j.getString("name"),tracks,j.optLong("sourceMs",-1),j.optLong("decodedMs",-1))
 }.getOrNull()
 
 @Composable
@@ -84,10 +94,13 @@ fun StemStudioScreen() {
     val cancel=remember { AtomicBoolean(false) }
     var project by remember { mutableStateOf(restoreSession(context,root)) }
     val tracks=project?.tracks.orEmpty()
+    var incomingName by remember { mutableStateOf<String?>(null) }
+    var incomingMs by remember { mutableLongStateOf(-1L) }
+    val journal=remember { context.getSharedPreferences("stem_diagnostic",0) }
     var busy by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
     var progress by remember { mutableIntStateOf(0) }
-    var status by remember { mutableStateOf("Зареди песен MP3/WAV. Моделът работи локално, без облачен AI.") }
+    var status by remember { mutableStateOf(journal.getString("pending",null)?.let { "Предишната обработка е прекъснала: $it" } ?: "Зареди песен MP3/WAV. Моделът работи локално, без облачен AI.") }
     var speed by remember { mutableFloatStateOf(1f) }
     var latency by remember { mutableFloatStateOf(0f) }
     var loopA by remember { mutableIntStateOf(-1) }
@@ -96,6 +109,7 @@ fun StemStudioScreen() {
     var compressed by remember { mutableStateOf(false) }
     var playPos by remember { mutableIntStateOf(0) }
     var playDuration by remember { mutableIntStateOf(0) }
+    fun stage(s:String){ journal.edit().putString("pending",s).commit(); handler.post { status=s } }
 
     fun edit(f:File,transform:(MixerTrack)->MixerTrack) { project=project?.let { it.copy(tracks=it.tracks.map { t->if(t.file==f)transform(t) else t }) }; player.controls.set(project?.tracks.orEmpty()) }
     fun stop(){ player.stop() }
@@ -131,26 +145,29 @@ fun StemStudioScreen() {
 
     val importSong=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if(uri==null || playing || busy) return@rememberLauncherForActivityResult
-        busy=true;progress=0;cancel.set(false);status="Подготвям песента..."
+        busy=true;progress=0;cancel.set(false);incomingMs=-1;incomingName=null;status="Подготвям песента..."
         scope.launch {
             try {
                 val built=withContext(Dispatchers.IO) {
                     val name=getName(context,uri)
+                    val originalMs=sourceDuration(context,uri)
+                    handler.post { incomingName=name; incomingMs=originalMs }
+                    stage("Копиране на аудиофайла")
                     val folder=File(root,UUID.randomUUID().toString()).apply { mkdirs() }
                     val ext=name.substringAfterLast('.', "audio").takeIf { it.matches(Regex("[A-Za-z0-9]{1,6}")) } ?: "audio"
                     val src=File(folder,"original."+ext)
                     context.contentResolver.openInputStream(uri)?.use { input -> src.outputStream().use { input.copyTo(it) } }
                         ?: error("Файлът не може да се отвори.")
                     val sep=StemSeparator.separateToFolder(context,src,folder,
-                        { n -> handler.post { progress=n;status="AI разделяне: "+n+"%" } },{ cancel.get() })
-                    val pp=Project(folder,name.substringBeforeLast('.', name),sep.stems.map { MixerTrack(it,titleFor(it)) })
+                        { n -> handler.post { progress=n;status="AI разделяне: "+n+"%" } },{ cancel.get() },{ stage(it) })
+                    val pp=Project(folder,name.substringBeforeLast('.', name),sep.stems.map { MixerTrack(it,titleFor(it)) },originalMs,sep.frames.toLong()*1000/44100)
                     saveSession(context,pp)
                     pp
                 }
-                project=built;loopA=-1;loopB=-1
+                project=built;loopA=-1;loopB=-1;playPos=0;playDuration=(built.decodedMs*44100/1000).toInt()
                 status="Готово: "+built.tracks.size+" писти — HT-Demucs. Други е остатъкът, а не идентифициран инструмент."
             } catch(t:Throwable) {status=if(cancel.get())"Разделянето е прекратено." else "Разделянето не е завършено: "+(t.message ?: t.javaClass.simpleName)}
-            finally {busy=false}
+            finally {journal.edit().remove("pending").apply();incomingName=null;incomingMs=-1;busy=false}
         }
     }
 
@@ -189,7 +206,9 @@ fun StemStudioScreen() {
     Scaffold(modifier=Modifier.fillMaxSize().safeDrawingPadding()){ insets ->
         Column(Modifier.fillMaxSize().padding(insets).padding(10.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
             Text("StemStudio",style=MaterialTheme.typography.headlineSmall)
-            Text(project?.name ?: "Няма песен", style=MaterialTheme.typography.titleMedium)
+            Text(incomingName ?: project?.name ?: "Няма песен", style=MaterialTheme.typography.titleMedium)
+            if(incomingName!=null) Text("Оригинал: "+durationText(incomingMs))
+            else if(project!=null) Text("Оригинал: "+durationText(project!!.sourceMs)+" | Писти: "+durationText(project!!.decodedMs))
             Text(status,style=MaterialTheme.typography.bodySmall)
             if(busy){LinearProgressIndicator(progress={progress/100f},modifier=Modifier.fillMaxWidth())}
             Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
@@ -204,7 +223,7 @@ fun StemStudioScreen() {
                 Slider(value=latency,onValueChange={latency=it;player.latencyFrames=(it*44.1f).toInt()},valueRange=-250f..250f,modifier=Modifier.weight(1f))
             }
             Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp)) {
-                Text((playPos/44100).toString()+" / "+(playDuration/44100)+" s",modifier=Modifier.weight(1f))
+                Text(durationText(playPos.toLong()*1000/44100)+" / "+durationText(if(playing)playDuration.toLong()*1000/44100 else project?.decodedMs ?: -1L),modifier=Modifier.weight(1f))
                 OutlinedButton(onClick={loopA=player.position;player.loopStart=loopA},enabled=playing){Text("A")}
                 OutlinedButton(onClick={if(player.position>loopA&&loopA>=0){loopB=player.position;player.loopEnd=loopB}},enabled=playing){Text("B")}
                 OutlinedButton(onClick={loopA=-1;loopB=-1;player.loopStart=-1;player.loopEnd=-1}){Text("Без loop")}
@@ -220,6 +239,12 @@ fun StemStudioScreen() {
                             Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                                 FilterChip(selected=t.muted,onClick={edit(t.file){it.copy(muted=!it.muted)}},label={Text("Mute")})
                                 FilterChip(selected=t.solo,onClick={edit(t.file){it.copy(solo=!it.solo)}},label={Text("Solo")})
+                                OutlinedButton(enabled=!busy&&!playing,onClick={
+                                    project=project?.let { p -> p.copy(tracks=p.tracks.map { x -> x.copy(solo=x.file==t.file,muted=if(x.file==t.file)false else x.muted) }) }
+                                    start(false)
+                                }){ Text("▶ Само") }
+                                }
+                            Row(verticalAlignment=Alignment.CenterVertically){
                                 Text("L");Slider(value=t.pan,onValueChange={v->edit(t.file){it.copy(pan=v)}},valueRange=-1f..1f,modifier=Modifier.weight(1f));Text("R")
                             }
                         }

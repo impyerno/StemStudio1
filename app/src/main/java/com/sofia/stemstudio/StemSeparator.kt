@@ -12,10 +12,9 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.FloatBuffer
 import kotlin.math.*
 
-data class SeparationResult(val stems: List<File>, val usedModel: String?)
+data class SeparationResult(val stems: List<File>, val usedModel: String?, val frames: Int)
 
 object StemSeparator {
     const val RATE = 44100
@@ -28,9 +27,10 @@ object StemSeparator {
     // One independent engine: no Activity or UI state. Outputs sample-aligned stereo WAVs.
     fun separateToFolder(
         context: Context, sourceAudio: File, outputDir: File,
-        progress: (Int) -> Unit = {}, cancelled: () -> Boolean = { false }
+        progress: (Int) -> Unit = {}, cancelled: () -> Boolean = { false }, stage: (String) -> Unit = {}
     ): SeparationResult {
         require(outputDir.isDirectory || outputDir.mkdirs())
+        stage("Подготовка на модела")
         val modelFile = File(context.filesDir, MODEL)
         if (!modelFile.isFile) {
             val part = File(context.filesDir, "$MODEL.part")
@@ -45,6 +45,7 @@ object StemSeparator {
         val raw = File(outputDir, "input.pcm.tmp")
         val created = mutableListOf<StereoWavSink>()
         try {
+            stage("Декодиране на аудиото")
             val format = decodePcm(sourceAudio, raw, cancelled)
             val sourceFrames = raw.length() / (2 * format.channels)
             check(sourceFrames > 0) { "Грешка при декодиране." }
@@ -57,9 +58,16 @@ object StemSeparator {
             OrtSession.SessionOptions().use { opts ->
                 opts.setIntraOpNumThreads(2)
                 opts.setInterOpNumThreads(1)
+                opts.setCPUArenaAllocator(false)
+                opts.setMemoryPatternOptimization(false)
+                stage("Зареждане на AI модела")
                 env.createSession(modelFile.absolutePath, opts).use { session ->
                     check(session.inputNames.contains("mix") && session.outputNames.contains("stems"))
                     val input = FloatArray(2 * WINDOW)
+                    val inBuffer = ByteBuffer.allocateDirect(2 * WINDOW * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+                    val data = ByteBuffer.allocateDirect(names.size * 2 * WINDOW * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+                    OnnxTensor.createTensor(env, inBuffer, longArrayOf(1,2,WINDOW.toLong())).use { tensor ->
+                    OnnxTensor.createTensor(env, data, longArrayOf(1,names.size.toLong(),2,WINDOW.toLong())).use { output ->
                     val tails = Array(names.size) { FloatArray(2 * OVERLAP) }
                     val energy = DoubleArray(names.size)
                     RandomAccessFile(raw, "r").use { raf ->
@@ -71,15 +79,10 @@ object StemSeparator {
                             readResampledWindow(raf, format, sourceFrames, start, count, input)
                             val last = start + WINDOW >= total
                             val emit = if (last) count else STEP
-                            OnnxTensor.createTensor(env, FloatBuffer.wrap(input), longArrayOf(1,2,WINDOW.toLong())).use { tensor ->
-                                session.run(mapOf("mix" to tensor)).use { result ->
-                                    val out = result.get("stems").orElseThrow() as OnnxTensor
-                                    val info = out.info
-                                    check(info.shape.contentEquals(longArrayOf(1,names.size.toLong(),2,WINDOW.toLong()))) {
-                                        "Неподдържан формат на AI модела."
-                                    }
-                                    val data = out.floatBuffer
-                                    check(data.remaining() == names.size * 2 * WINDOW)
+                            inBuffer.clear(); inBuffer.put(input); inBuffer.rewind()
+                            stage("AI блок ${start / STEP + 1} от ${1 + (max(0,total-WINDOW) + STEP - 1) / STEP}")
+                            session.run(mapOf("mix" to tensor), mapOf("stems" to output)).use { _ ->
+                                    stage("Запис на пистите")
                                     for (s in names.indices) {
                                         val offset=s*2*WINDOW
                                         val pcm=ShortArray(emit*2)
@@ -97,7 +100,6 @@ object StemSeparator {
                                         if(!last) for(c in 0..1) for(i in 0 until OVERLAP)
                                             tails[s][c*OVERLAP+i]=data.get(offset+c*WINDOW+STEP+i)
                                     }
-                                }
                             }
                             progress(((start+emit).toLong()*100/total).toInt())
                             first=false
@@ -113,7 +115,9 @@ object StemSeparator {
                     check(peak>1e-7) { "Няма открит звуков сигнал." }
                     val accepted=files.filterIndexed { i,_ -> rms[i] >= max(1e-6, peak*0.001) }
                     check(accepted.isNotEmpty())
-                    return SeparationResult(accepted, "HT-Demucs 6s")
+                    return SeparationResult(accepted, "HT-Demucs 6s", total)
+                    }
+                    }
                 }
             }
         } catch(t: Throwable) {
