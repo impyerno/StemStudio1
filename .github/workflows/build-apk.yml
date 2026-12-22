@@ -1,32 +1,37 @@
 name: Build StemStudio APK
-
 on:
   push:
-    branches: [ main ]
+    branches: [main, stemstudio-v02]
   workflow_dispatch:
-
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - name: Fetch and verify the local separation model
+        run: |
+          mkdir -p app/src/main/assets/models
+          curl --fail --location https://raw.githubusercontent.com/facebookresearch/demucs/main/LICENSE -o app/src/main/assets/models/DEMUCS_LICENSE.txt
+          curl --fail --location --retry 3 'https://huggingface.co/StemSplitio/htdemucs-6s-onnx/resolve/main/htdemucs_6s_fp16weights.onnx' -o app/src/main/assets/models/htdemucs_6s_fp16weights.onnx
+          echo '7ce55792e2231c93fbf92de95f5fd5b3a5e6c89f7db690dfd693e8f1dce56869  app/src/main/assets/models/htdemucs_6s_fp16weights.onnx' | sha256sum --check
+      - name: Test model contract on synthetic audio
+        run: |
+          python -m pip install --quiet 'numpy<3' onnxruntime
+          python tools/check_model.py
+      - name: Test audio engine and build debug APK
+        run: gradle testDebugUnitTest assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
         with:
-          name: StemStudio-debug-apk
+          name: StemStudio-v02-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

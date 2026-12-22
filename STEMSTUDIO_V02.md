@@ -1,0 +1,7 @@
+# StemStudio 0.2 — separation preview
+- Standalone local Android build; no Sofia Orchestra source is modified.
+- Model: HT-Demucs 6s, MIT, Meta AI authors Alexandre Défossez, Simon Rouard et al. ONNX export by StemSplit, https://huggingface.co/StemSplitio/htdemucs-6s-onnx . Source: https://github.com/facebookresearch/demucs .
+- Exact model SHA256 is checked in the build. The model accepts stereo 44.1 kHz chunks and returns 6 source categories. "Other" is a real residual category, not automatic discovery of arbitrary instruments. Silence is filtered by relative RMS, not guessed identity.
+- The previous no-model duplicate-mix fallback is removed. Failure is reported explicitly.
+- Audio is kept on the phone: model inference, mix, solo, mute, pan, WAV/M4A export with the Android document picker. The playback mixer uses a common sample timeline. Synthetic contract/mixer tests are not evidence of real-song quality or phone performance.
+- Open-vocabulary instrument discovery, instrument timbre replacement, MP3 export and real-device validation are further work. Do not market the preview as arbitrary instrument separation.
