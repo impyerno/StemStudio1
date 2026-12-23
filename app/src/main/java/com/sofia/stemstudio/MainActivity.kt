@@ -44,7 +44,7 @@ class MainActivity: ComponentActivity() {
 
 private val titles=mapOf("drums" to "Барабани","bass" to "Бас","other" to "Други (неразделени)",
     "vocals" to "Вокал","guitar" to "Китара","piano" to "Пиано","take" to "Запис")
-private fun titleFor(f:File):String { val key=f.nameWithoutExtension.removePrefix("mega_");return MegaCatalog.titles[key] ?: if(key=="residual")"Остатък (неразделено)" else titles[f.nameWithoutExtension.substringAfterLast('_')] ?: f.nameWithoutExtension }
+private fun titleFor(f:File):String { if(f.name.startsWith("import_"))return f.nameWithoutExtension.substringAfter("_").substringAfter("_"); val key=f.nameWithoutExtension.removePrefix("mega_");return MegaCatalog.titles[key] ?: if(key=="residual")"Остатък (неразделено)" else titles[f.nameWithoutExtension.substringAfterLast('_')] ?: f.nameWithoutExtension }
 
 private fun getName(context:Context,uri:Uri):String {
     val n=context.contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use {
@@ -97,6 +97,8 @@ fun StemStudioScreen() {
     var incomingName by remember { mutableStateOf<String?>(null) }
     var incomingMs by remember { mutableLongStateOf(-1L) }
     val journal=remember { context.getSharedPreferences("stem_diagnostic",0) }
+    var mode by remember { mutableStateOf(MegaBatchPlan.Mode.FAST) }
+    var showModes by remember { mutableStateOf(false) }
     var manual by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showManual by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -147,7 +149,8 @@ fun StemStudioScreen() {
 
     val importSong=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if(uri==null || playing || busy) return@rememberLauncherForActivityResult
-        val forced=manual
+        val forced=manual; val selectedMode=mode
+        if(selectedMode==MegaBatchPlan.Mode.MANUAL && forced.isEmpty()){status="Избери поне един инструмент.";return@rememberLauncherForActivityResult}
         busy=true;progress=0;cancel.set(false);incomingMs=-1;incomingName=null;status="Подготвям песента..."
         scope.launch {
             try {
@@ -161,7 +164,7 @@ fun StemStudioScreen() {
                     val src=File(folder,"original."+ext)
                     context.contentResolver.openInputStream(uri)?.use { input -> src.outputStream().use { input.copyTo(it) } }
                         ?: error("Файлът не може да се отвори.")
-                    val sep=runMegaWorker(context,src,folder,forced,cancel,
+                    val sep=runMegaWorker(context,src,folder,forced,selectedMode,cancel,
                         { n -> handler.post { progress=n;status="AI разделяне: "+n+"%" } },{ stage(it) })
                     val pp=Project(folder,name.substringBeforeLast('.', name),sep.stems.map { MixerTrack(it,titleFor(it)) },originalMs,sep.frames.toLong()*1000/44100)
                     saveSession(context,pp)
@@ -171,6 +174,32 @@ fun StemStudioScreen() {
                 status="Готово: "+built.tracks.size+" писти — Mega 53. Остатъкът съдържа неразделеното; автоматичният подбор може да пропусне инструмент."
             } catch(t:Throwable) {status=if(cancel.get())"Разделянето е прекратено." else "Разделянето не е завършено: "+(t.message ?: t.javaClass.simpleName)}
             finally {journal.edit().remove("pending").apply();incomingName=null;incomingMs=-1;busy=false}
+        }
+    }
+
+    val importStems=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if(uri==null||busy||playing)return@rememberLauncherForActivityResult
+        busy=true;progress=0;cancel.set(false);status="Импорт на готови писти (без AI)..."
+        scope.launch {
+            try {
+                val built=withContext(Dispatchers.IO){
+                    val name=getName(context,uri)
+                    val folder=File(root,UUID.randomUUID().toString()).apply{mkdirs()}
+                    val zip=File(folder,"stems.zip")
+                    try {
+                        context.contentResolver.openInputStream(uri)?.use{input->zip.outputStream().use{out->
+                            val b=ByteArray(65536);var bytes=0L
+                            while(true){if(cancel.get())throw InterruptedException("Отказано.");val n=input.read(b);if(n<0)break;bytes+=n;check(bytes<=1_500_000_000L){"ZIP е твърде голям."};out.write(b,0,n)}
+                        }} ?: error("ZIP не може да се отвори.")
+                        val sep=StemSeparator.importZip(zip,folder,{n->handler.post{progress=n}},{cancel.get()},{stage(it)})
+                        val ms=sep.frames.toLong()*1000/44100
+                        Project(folder,name.substringBeforeLast('.',name),sep.stems.map{MixerTrack(it,titleFor(it))},ms,ms).also{saveSession(context,it)}
+                    }finally{zip.delete()}
+                }
+                project=built;loopA=-1;loopB=-1;playPos=0;playDuration=(built.decodedMs*44100/1000).toInt()
+                status="Готови ${built.tracks.size} писти, без повторно разделяне."
+            }catch(t:Throwable){status="Импортът не завърши: "+(t.message ?: t.javaClass.simpleName)}
+            finally{journal.edit().remove("pending").apply();busy=false}
         }
     }
 
@@ -199,17 +228,27 @@ fun StemStudioScreen() {
         val p=project ?: return
         val selected=when(which) {
             "solo"->p.tracks.filter{it.solo && !it.muted}.map{it.copy(solo=false,muted=false)}
-            "instrumental"->p.tracks.filter{!it.muted && !it.recorded && !it.file.name.contains("vocal")}.map{it.copy(solo=false)}
+            "instrumental"->p.tracks.filter{!it.muted && !it.recorded && !it.file.name.contains("vocal",ignoreCase=true)}.map{it.copy(solo=false)}
             else->p.tracks
         }
         if(StemMix.active(selected).isEmpty()){status=if(which=="solo")"Избери писта със Solo." else "Няма активни писти.";return}
         exportTracks=selected
         if(compressed)exportM4a.launch(p.name+"_"+which+".m4a") else exportWav.launch(p.name+"_"+which+".wav")
     }
+    if(showModes){
+        AlertDialog(onDismissRequest={showModes=false},title={Text("Начин на разделяне")},text={
+            Column{
+                for((value,label) in listOf(MegaBatchPlan.Mode.FAST to "Бърз авто: проби от цялата песен",MegaBatchPlan.Mode.THOROUGH to "Подробен авто: анализ на цялата песен",MegaBatchPlan.Mode.MANUAL to "Само избраните от мен")){
+                    Row(verticalAlignment=Alignment.CenterVertically){RadioButton(selected=mode==value,onClick={mode=value});Text(label)}
+                }
+                Text("Бързият анализ може да пропусне кратък или тих инструмент. И в двата авто режима можеш да добавиш ръчно от всички 53.")
+            }
+        },confirmButton={TextButton(onClick={showModes=false}){Text("Готово")}})
+    }
     if(showManual){
         AlertDialog(onDismissRequest={showManual=false},title={Text("Допълнителни инструменти")},text={
             Column {
-                Text("Автоматичният анализ остава включен. Отбележи инструменти, които знаеш, че присъстват. Избягвай група и нейни подвидове едновременно.")
+                Text("Отбележи инструменти, които знаеш, че присъстват. В ръчен режим се обработват само те. Избягвай група и нейни подвидове едновременно.")
                 LazyColumn(Modifier.heightIn(max=340.dp)){
                     items(MegaCatalog.titles.entries.toList(), key={it.key}){entry->
                         Row(verticalAlignment=Alignment.CenterVertically){Checkbox(checked=entry.key in manual,onCheckedChange={v->manual=if(v)manual+entry.key else manual-entry.key});Text(entry.value)}
@@ -220,7 +259,7 @@ fun StemStudioScreen() {
     }
     Scaffold(modifier=Modifier.fillMaxSize().safeDrawingPadding()){ insets ->
         Column(Modifier.fillMaxSize().padding(insets).padding(10.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-            Text("StemStudio Mega 53",style=MaterialTheme.typography.headlineSmall)
+            Text("StemStudio Mega 53 Fast",style=MaterialTheme.typography.headlineSmall)
             Text(incomingName ?: project?.name ?: "Няма песен", style=MaterialTheme.typography.titleMedium)
             if(incomingName!=null) Text("Оригинал: "+durationText(incomingMs))
             else if(project!=null) Text("Оригинал: "+durationText(project!!.sourceMs)+" | Писти: "+durationText(project!!.decodedMs))
@@ -231,7 +270,12 @@ fun StemStudioScreen() {
                 OutlinedButton(onClick={cancel.set(true)},enabled=busy,modifier=Modifier.weight(1f)){Text("Отказ")}
                 OutlinedButton(onClick={project?.let{saveSession(context,it);status="Сесията е запазена."}},enabled=project!=null&&!busy){Text("Сесия")}
             }
-            OutlinedButton(onClick={showManual=true},enabled=!busy&&!playing,modifier=Modifier.fillMaxWidth()){Text(if(manual.isEmpty())"Автоматично • + инструмент (53)" else "Авто + ${manual.size} избрани инструмента")}
+            Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                OutlinedButton(onClick={importStems.launch(arrayOf("application/zip","application/x-zip-compressed","application/octet-stream"))},enabled=!busy&&!playing,modifier=Modifier.weight(1f)){Text("Импорт ZIP")}
+                OutlinedButton(onClick={runCatching{context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,Uri.parse("https://www.mvsep.com/"))) }.onFailure{status="Отвори mvsep.com в браузъра."}},enabled=!busy&&!playing,modifier=Modifier.weight(1f)){Text("MVSep облак")}
+            }
+            OutlinedButton(onClick={showModes=true},enabled=!busy&&!playing,modifier=Modifier.fillMaxWidth()){Text(when(mode){MegaBatchPlan.Mode.FAST->"Бърз авто";MegaBatchPlan.Mode.THOROUGH->"Подробен авто";MegaBatchPlan.Mode.MANUAL->"Само ръчно избрани"})}
+            OutlinedButton(onClick={showManual=true},enabled=!busy&&!playing,modifier=Modifier.fillMaxWidth()){Text(if(manual.isEmpty())"Избери допълнителен инструмент (53)" else "${manual.size} ръчно избрани инструмента")}
             Text("Темпо: "+(speed*100).toInt()+"% (без смяна на тоналността)")
             Slider(value=speed,onValueChange={speed=it;player.speed=it},valueRange=0.65f..1.25f,enabled=!busy)
             Row(verticalAlignment=Alignment.CenterVertically) {

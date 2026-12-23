@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         ndk { abiFilters += "arm64-v8a" }
-        versionCode = 5
-        versionName = "0.3.0-mega53-preview"
+        versionCode = 6
+        versionName = "0.3.1-mega53-fast"
     }
 
     buildTypes {

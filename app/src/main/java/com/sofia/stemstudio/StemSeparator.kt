@@ -50,7 +50,7 @@ object StemSeparator {
             return file
         } finally {tmp.delete()}
     }
-    private fun detect(context:Context,raw:File,format:PcmFormat,sourceFrames:Long,cancelled:()->Boolean):Map<String,Float> {
+    private fun detect(context:Context,raw:File,format:PcmFormat,sourceFrames:Long,cancelled:()->Boolean,mode:MegaBatchPlan.Mode):Map<String,Float> {
         val labels=context.assets.open("mega/yamnet_label_list.txt").bufferedReader().use{it.readLines()}
         require(labels.size==521)
         val file=File(context.cacheDir,"yamnet-v1.tflite")
@@ -61,22 +61,20 @@ object StemSeparator {
         org.tensorflow.lite.Interpreter(file,options).use { interpreter->
             val total=(sourceFrames*16000/format.rate).toInt()
             RandomAccessFile(raw,"r").use{r->
-                var start=0
-                while(start<total){
+                for(start in MegaBatchPlan.detectionStarts(total,mode=mode)){
                     if(cancelled())throw InterruptedException("Отказано.")
                     readWindow(r,format,sourceFrames,start,min(15600,total-start),stereo,16000,15600)
                     for(i in frame.indices)frame[i]=(stereo[i]+stereo[15600+i])*0.5f
                     interpreter.run(frame,output)
                     for(i in max.indices)if(output[0][i].isFinite())max[i]=maxOf(max[i],output[0][i])
-                    start+=7800
                 }
             }
         }
         return labels.zip(max.toList()).toMap()
     }
     @Synchronized
-    fun separateToFolder(context: Context, sourceAudio: File, outputDir: File,
-        progress:(Int)->Unit={},cancelled:()->Boolean={false},stage:(String)->Unit={},manual:Set<String> = emptySet()):SeparationResult {
+    internal fun separateToFolder(context: Context, sourceAudio: File, outputDir: File,
+        progress:(Int)->Unit={},cancelled:()->Boolean={false},stage:(String)->Unit={},manual:Set<String> = emptySet(),mode:MegaBatchPlan.Mode = MegaBatchPlan.Mode.FAST):SeparationResult {
         require(outputDir.isDirectory || outputDir.mkdirs());checkMemory(context,true)
         val manifest=context.assets.open("mega/manifest.json").bufferedReader().use{org.json.JSONObject(it.readText())}
         check(manifest.getInt("samples")==44032 && manifest.getInt("frames")==87)
@@ -95,7 +93,7 @@ object StemSeparator {
             require(total>0 && total<=RATE*60*20){"Максимална дължина: 20 минути."}
             check(outputDir.usableSpace > total.toLong()*4*2){"Няма достатъчно място за WAV пистите."}
             stage("Разпознаване на инструменти (локално)")
-            val scores=detect(context,raw,format,sourceFrames,cancelled)
+            val scores=if(mode==MegaBatchPlan.Mode.MANUAL) emptyMap() else detect(context,raw,format,sourceFrames,cancelled,mode)
             val selected=MegaCatalog.choose(scores,manual)
             if(selected.isEmpty())error("Не открих уверено инструмент. Избери един или повече ръчно от 53-те вида.")
             check(outputDir.usableSpace>total.toLong()*4*(selected.size+3)){"Няма място за ${selected.size} WAV писти."}
@@ -113,38 +111,67 @@ object StemSeparator {
                     OnnxTensor.createTensor(env,latent,longArrayOf(1,spectrum.frames.toLong(),62,256)).use{latentTensor->
                       OnnxTensor.createTensor(env,mask,longArrayOf(1,spectrum.frames.toLong(),MegaSpectrum.WIDTH.toLong())).use{maskTensor->
                         RandomAccessFile(raw,"r").use { raf->
-                          var start=0;var first=true
-                          while(start<total){
-                            if(cancelled())throw InterruptedException("Отказано.");checkMemory(context)
-                            val count=min(WINDOW,total-start);val last=start+WINDOW>=total;val emit=if(last)count else STEP
-                            readWindow(raf,format,sourceFrames,start,count,input,RATE,WINDOW)
-                            val originalPcm=ShortArray(emit*2)
-                            for(i in 0 until emit)for(c in 0..1){val a=input[c*WINDOW+i];sourceEnergy+=a.toDouble()*a;originalPcm[2*i+c]=toPcm(a)}
-                            originalSink.append(originalPcm)
-                            val packed=spectrum.encode(input);inBuf.clear();inBuf.put(packed);inBuf.rewind()
-                            stage("AI блок ${start/STEP+1} от ${1+(max(0,total-WINDOW)+STEP-1)/STEP}: общ двигател")
-                            enc.run(mapOf("spectrogram" to inputTensor),mapOf("latent" to latentTensor)).use{}
-                            val maskArray=FloatArray(spectrum.frames*MegaSpectrum.WIDTH)
-                            // Only one independent mask head is loaded at a time; the encoder runs once per segment.
-                            for(s in selected.indices){
-                                if(cancelled())throw InterruptedException("Отказано.")
-                                stage("Писта ${s+1}/${selected.size}: ${MegaCatalog.titles.getValue(selected[s])}")
-                                sessionOptions().use{ho->env.createSession(heads[s].absolutePath,ho).use{head->
-                                    head.run(mapOf("latent" to latentTensor),mapOf("mask" to maskTensor)).use{}
-                                }}
-                                for(i in maskArray.indices){val v=mask.get(i);check(v.isFinite()){ "Невалиден AI резултат." };maskArray[i]=v}
-                                val audio=spectrum.decode(packed,maskArray);val pcm=ShortArray(emit*2)
-                                for(i in 0 until emit)for(c in 0..1){
-                                    val fresh=audio[c*WINDOW+i];val alpha=if(!first&&i<OVERLAP)i.toFloat()/OVERLAP else 1f
-                                    val value=if(!first&&i<OVERLAP)tails[s][c*OVERLAP+i]*(1-alpha)+fresh*alpha else fresh
-                                    check(value.isFinite());energies[s]+=value.toDouble()*value;pcm[2*i+c]=toPcm(value)
-                                }
-                                created[s].append(pcm)
-                                if(!last)for(c in 0..1)for(i in 0 until OVERLAP)tails[s][c*OVERLAP+i]=audio[c*WINDOW+STEP+i]
-                            }
-                            progress(((start+emit).toLong()*95/total).toInt());first=false
-                            if(last)break;start+=STEP
+                          val blocks=MegaBatchPlan.blocks(total,WINDOW,OVERLAP)
+                          // Bounded in-memory feature batch. One independent head session at
+                          // a time, reused for up to eight blocks; no repeated disk scans.
+                          val packed=FloatArray(spectrum.frames*MegaSpectrum.WIDTH)
+                          val maskArray=FloatArray(packed.size)
+                          val rowFloats=packed.size+spectrum.latent
+                          val rowBytes=rowFloats.toLong()*4
+                          val available=android.app.ActivityManager.MemoryInfo().also{am.getMemoryInfo(it)}.availMem
+                          val batchSize=minOf(MegaBatchPlan.DEFAULT_BATCH,blocks.size,
+                              (minOf(112L*1024*1024,available/24)/rowBytes).toInt().coerceAtLeast(1))
+                          val cache=buf(rowFloats*batchSize)
+                          fun putRow(i:Int){
+                              val target=cache.duplicate();target.position(i*rowFloats)
+                              target.put(inBuf.duplicate().apply{clear()})
+                              target.put(latent.duplicate().apply{clear()})
                           }
+                          fun getRow(i:Int){
+                              val source=cache.duplicate();source.position(i*rowFloats)
+                              source.get(packed)
+                              source.limit((i+1)*rowFloats)
+                              latent.clear();latent.put(source);latent.rewind()
+                          }
+                          var done=0L
+                          val work=blocks.size.toLong()*(selected.size+1)
+                          var lastPercent=-1
+                          fun completed(){done++;val pc=(done*95/work).toInt();if(pc!=lastPercent){lastPercent=pc;progress(pc)}}
+                            for((batchIndex,batch) in blocks.chunked(batchSize).withIndex()){
+                              stage("AI блокове ${batchIndex*batchSize+1}–${batchIndex*batchSize+batch.size} от ${blocks.size}: общ двигател")
+                              for((i,b) in batch.withIndex()){
+                                if(cancelled())throw InterruptedException("Отказано.");checkMemory(context)
+                                readWindow(raf,format,sourceFrames,b.start,b.count,input,RATE,WINDOW)
+                                val originalPcm=ShortArray(b.emit*2)
+                                for(i in 0 until b.emit)for(c in 0..1){val a=input[c*WINDOW+i];sourceEnergy+=a.toDouble()*a;originalPcm[2*i+c]=toPcm(a)}
+                                originalSink.append(originalPcm)
+                                val packedNow=spectrum.encode(input);inBuf.clear();inBuf.put(packedNow);inBuf.rewind()
+                                enc.run(mapOf("spectrogram" to inputTensor),mapOf("latent" to latentTensor)).use{}
+                                putRow(i)
+                                completed()
+                              }
+                              for(s in selected.indices){
+                                if(cancelled())throw InterruptedException("Отказано.");checkMemory(context)
+                                stage("Пакет ${batchIndex+1}: писта ${s+1}/${selected.size} — ${MegaCatalog.titles.getValue(selected[s])}")
+                                sessionOptions().use{ho->env.createSession(heads[s].absolutePath,ho).use{head->
+                                  for((i,b) in batch.withIndex()){
+                                    if(cancelled())throw InterruptedException("Отказано.")
+                                    getRow(i)
+                                    head.run(mapOf("latent" to latentTensor),mapOf("mask" to maskTensor)).use{}
+                                    for(i in maskArray.indices){val v=mask.get(i);check(v.isFinite()){"Невалиден AI резултат."};maskArray[i]=v}
+                                    val audio=spectrum.decode(packed,maskArray);val pcm=ShortArray(b.emit*2)
+                                    for(i in 0 until b.emit)for(c in 0..1){
+                                      val fresh=audio[c*WINDOW+i];val alpha=if(!b.first&&i<OVERLAP)i.toFloat()/OVERLAP else 1f
+                                      val value=if(!b.first&&i<OVERLAP)tails[s][c*OVERLAP+i]*(1-alpha)+fresh*alpha else fresh
+                                      check(value.isFinite());energies[s]+=value.toDouble()*value;pcm[2*i+c]=toPcm(value)
+                                    }
+                                    created[s].append(pcm)
+                                    if(!b.last)for(c in 0..1)for(i in 0 until OVERLAP)tails[s][c*OVERLAP+i]=audio[c*WINDOW+STEP+i]
+                                    completed()
+                                  }
+                                }}
+                              }
+                            }
                         }
                       }
                     }
@@ -160,6 +187,62 @@ object StemSeparator {
             progress(100)
             return SeparationResult(accepted+residual,"Mega 53 Modular",total)
         } finally {created.forEach{runCatching{it.close()}};raw.delete();original.delete()}
+    }
+    /** Import already-separated audio, without re-running the model. Normalize each
+     * independent stream to stereo PCM, keeping the shared beginning and timeline. */
+    internal fun importZip(zip:File, folder:File, progress:(Int)->Unit, cancelled:()->Boolean,stage:(String)->Unit):SeparationResult {
+        val temp=File(folder,"zip-input.tmp");val raw=File(folder,"zip-pcm.tmp")
+        val results=mutableListOf<File>();val lengths=mutableListOf<Int>()
+        val maxBytes=1_500_000_000L
+        try {
+            java.util.zip.ZipFile(zip).use { archive ->
+                val entries=archive.entries().asSequence().filter{!it.isDirectory && it.name.substringAfterLast('.').lowercase() in setOf("mp3","wav","flac","m4a","aac","ogg") && !it.name.startsWith("__MACOSX/")}.toList()
+                require(entries.isNotEmpty() && entries.size<=128){"ZIP трябва да съдържа между 1 и 128 аудиописти."}
+                require(entries.all{it.size in 1..maxBytes} && entries.sumOf{it.size}<=maxBytes){"Прекалено голям ZIP архив."}
+                for((n,entry) in entries.withIndex()){
+                    if(cancelled())throw InterruptedException("Отказано.")
+                    val label=entry.name.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
+                        .replace(Regex("[^\\p{L}\\p{N} _.-]"),"_").take(100)
+                    stage("Импорт ${n+1}/${entries.size}: $label")
+                    // Never extract the archive's paths. Use a single private scratch file.
+                    archive.getInputStream(entry).use{input->temp.outputStream().use{out->
+                        val b=ByteArray(65536);var bytes=0L
+                        while(true){if(cancelled())throw InterruptedException("Отказано.");val read=input.read(b);if(read<0)break;bytes+=read;check(bytes<=entry.size);out.write(b,0,read)}
+                        check(bytes==entry.size)
+                    }}
+                    val fmt=decodePcm(temp,raw,cancelled);val frames=raw.length()/(2L*fmt.channels)
+                    require(frames>0 && frames.toDouble()/fmt.rate<=1200.0){"Невалидна продължителност на писта."}
+                    val total=(frames*RATE/fmt.rate).toInt()
+                    check(folder.usableSpace>total.toLong()*4+10_000_000){"Недостатъчно място."}
+                    val out=File(folder,"import_${n}_$label.wav")
+                    StereoWavSink(out).use { sink ->
+                        RandomAccessFile(raw,"r").use { r ->
+                            val window=8192;val pcm=FloatArray(window*2)
+                            var start=0
+                            while(start<total){
+                                if(cancelled())throw InterruptedException("Отказано.")
+                                val count=min(window,total-start);readWindow(r,fmt,frames,start,count,pcm,RATE,window)
+                                sink.append(ShortArray(count*2){i->toPcm(pcm[(i%2)*window+i/2])});start+=count
+                            }
+                        }
+                    }
+                    results.add(out);lengths.add(total);raw.delete();temp.delete()
+                    progress((n+1)*95/entries.size)
+                }
+            }
+            val total=lengths.maxOrNull() ?: error("Няма писти.")
+            require(total-(lengths.minOrNull() ?: total)<=RATE){"Пистите са с различна дължина (над 1 секунда). Не ги синхронизирам автоматично."}
+            // Common decoder padding differences: preserve start, pad only the end.
+            for((i,f) in results.withIndex()) if(lengths[i]<total){
+                RandomAccessFile(f,"rw").use{r->
+                    r.setLength(44+total*4L)
+                    r.seek(4);r.writeInt(Integer.reverseBytes(36+total*4))
+                    r.seek(40);r.writeInt(Integer.reverseBytes(total*4))
+                }
+            }
+            progress(100)
+            return SeparationResult(results,"Imported stems",total)
+        }finally{temp.delete();raw.delete()}
     }
     private fun toPcm(x:Float):Short=(x.coerceIn(-1f,.999969f)*32768f).roundToInt().toShort()
     /** Mixture-consistent residual. If overlapping heads would overflow PCM16, all
@@ -211,6 +294,7 @@ object StemSeparator {
             var inputEnded=false
             var ended=false
             var empty=0
+            var decodedBytes=0L
             raw.outputStream().buffered().use { stream ->
                 while(!ended) {
                     if(cancelled()) throw InterruptedException("Отказано.")
@@ -245,6 +329,8 @@ object StemSeparator {
                                     val b=codec.getOutputBuffer(o) ?: error("Липсва PCM.")
                                     b.position(info.offset); b.limit(info.offset+info.size)
                                     val bytes=ByteArray(info.size); b.get(bytes); stream.write(bytes)
+                                    decodedBytes+=bytes.size
+                                    check(decodedBytes <= 192000L*4*1201) { "Аудиото надхвърля допустимия размер." }
                                 }
                                 ended=(info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0
                             } finally { codec.releaseOutputBuffer(o,false) }

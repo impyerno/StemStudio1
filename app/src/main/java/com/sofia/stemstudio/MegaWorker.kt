@@ -34,6 +34,7 @@ class MegaWorkerService:Service() {
                 canceled.set(false)
                 val data=msg.data;val source=data.getString("source").orEmpty();val folder=data.getString("folder").orEmpty()
                 val manual=data.getStringArrayList("manual")?.toSet().orEmpty()
+                val mode=runCatching{MegaBatchPlan.Mode.valueOf(data.getString("mode").orEmpty())}.getOrDefault(MegaBatchPlan.Mode.FAST)
                 Thread {
                     try {
                         val root=File(getExternalFilesDir(null) ?: filesDir,"sessions").canonicalFile
@@ -41,7 +42,7 @@ class MegaWorkerService:Service() {
                         require(out.parentFile==root && src.parentFile==out && src.isFile){"Невалидна работна папка."}
                         val r=StemSeparator.separateToFolder(this,src,out,
                             {n->send(reply,PROGRESS){it.putInt("n",n)}},{canceled.get()},
-                            {s->send(reply,STAGE){it.putString("stage",s)}},manual)
+                            {s->send(reply,STAGE){it.putString("stage",s)}},manual,mode)
                         send(reply,DONE){it.putStringArrayList("files",ArrayList(r.stems.map{f->f.name}));it.putInt("frames",r.frames)}
                     }catch(t:Throwable){send(reply,ERROR){it.putString("error",t.message ?: t.javaClass.simpleName)}}
                     finally{active.set(false)}
@@ -53,7 +54,7 @@ class MegaWorkerService:Service() {
     override fun onDestroy(){canceled.set(true);super.onDestroy()}
 }
 
-internal suspend fun runMegaWorker(context:Context,source:File,folder:File,manual:Set<String>,cancel:AtomicBoolean,
+internal suspend fun runMegaWorker(context:Context,source:File,folder:File,manual:Set<String>,mode:MegaBatchPlan.Mode,cancel:AtomicBoolean,
                                    progress:(Int)->Unit,stage:(String)->Unit):SeparationResult=suspendCancellableCoroutine { continuation ->
     val main=Handler(Looper.getMainLooper());var bound=false;var remote:Messenger?=null;var last="Подготовка";val finished=AtomicBoolean(false)
     lateinit var connection:ServiceConnection
@@ -77,7 +78,7 @@ internal suspend fun runMegaWorker(context:Context,source:File,folder:File,manua
     connection=object:ServiceConnection {
         override fun onServiceConnected(name:ComponentName,binder:IBinder){
             remote=Messenger(binder)
-            try{remote!!.send(Message.obtain(null,START).apply{replyTo=receiver;data=Bundle().apply{putString("source",source.absolutePath);putString("folder",folder.absolutePath);putStringArrayList("manual",ArrayList(manual))}})}catch(t:Throwable){fail("Не може да се стартира AI двигателят.")}
+            try{remote!!.send(Message.obtain(null,START).apply{replyTo=receiver;data=Bundle().apply{putString("source",source.absolutePath);putString("folder",folder.absolutePath);putStringArrayList("manual",ArrayList(manual));putString("mode",mode.name)}})}catch(t:Throwable){fail("Не може да се стартира AI двигателят.")}
         }
         override fun onServiceDisconnected(name:ComponentName){runCatching{File(context.cacheDir,"mega-force-small").writeText("1")};fail("AI двигателят се затвори на етап: $last. Възможна причина е недостиг на RAM. При следваща проба използвам малките 1-секундни блокове.")}
         override fun onBindingDied(name:ComponentName){onServiceDisconnected(name)}
