@@ -19,7 +19,7 @@ android {
 
     buildTypes {
         getByName("debug") {
-            applicationIdSuffix = ".mega53"
+            applicationIdSuffix = ".mega53.fast"
         }
     }
 
