@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -94,6 +95,7 @@ fun StemStudioScreen() {
     val cancel=remember { AtomicBoolean(false) }
     var project by remember { mutableStateOf(restoreSession(context,root)) }
     val tracks=project?.tracks.orEmpty()
+    var showOptions by remember { mutableStateOf(tracks.isEmpty()) }
     var incomingName by remember { mutableStateOf<String?>(null) }
     var incomingMs by remember { mutableLongStateOf(-1L) }
     val journal=remember { context.getSharedPreferences("stem_diagnostic",0) }
@@ -170,7 +172,7 @@ fun StemStudioScreen() {
                     saveSession(context,pp)
                     pp
                 }
-                project=built;loopA=-1;loopB=-1;playPos=0;playDuration=(built.decodedMs*44100/1000).toInt()
+                project=built;showOptions=false;loopA=-1;loopB=-1;playPos=0;playDuration=(built.decodedMs*44100/1000).toInt()
                 status="Готово: "+built.tracks.size+" писти — Mega 53. Остатъкът съдържа неразделеното; автоматичният подбор може да пропусне инструмент."
             } catch(t:Throwable) {status=if(cancel.get())"Разделянето е прекратено." else "Разделянето не е завършено: "+(t.message ?: t.javaClass.simpleName)}
             finally {journal.edit().remove("pending").apply();incomingName=null;incomingMs=-1;busy=false}
@@ -196,7 +198,7 @@ fun StemStudioScreen() {
                         Project(folder,name.substringBeforeLast('.',name),sep.stems.map{MixerTrack(it,titleFor(it))},ms,ms).also{saveSession(context,it)}
                     }finally{zip.delete()}
                 }
-                project=built;loopA=-1;loopB=-1;playPos=0;playDuration=(built.decodedMs*44100/1000).toInt()
+                project=built;showOptions=false;loopA=-1;loopB=-1;playPos=0;playDuration=(built.decodedMs*44100/1000).toInt()
                 status="Готови ${built.tracks.size} писти, без повторно разделяне."
             }catch(t:Throwable){status="Импортът не завърши: "+(t.message ?: t.javaClass.simpleName)}
             finally{journal.edit().remove("pending").apply();busy=false}
@@ -258,9 +260,17 @@ fun StemStudioScreen() {
         },confirmButton={TextButton(onClick={showManual=false}){Text("Готово")}},dismissButton={TextButton(onClick={manual=emptySet();showManual=false}){Text("Само автоматично")}})
     }
     Scaffold(modifier=Modifier.fillMaxSize().safeDrawingPadding()){ insets ->
-        Column(Modifier.fillMaxSize().padding(insets).padding(10.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
-            Text("StemStudio Mega 53 Fast",style=MaterialTheme.typography.headlineSmall)
-            Text(incomingName ?: project?.name ?: "Няма песен", style=MaterialTheme.typography.titleMedium)
+        // One scroll container owns the complete screen. A weighted child list can
+        // collapse to zero height on phones with large text or a tall control panel.
+        LazyColumn(
+            modifier=Modifier.fillMaxSize().padding(insets),
+            contentPadding=PaddingValues(10.dp),
+            verticalArrangement=Arrangement.spacedBy(8.dp)
+        ) {
+            item(key="header") {
+                Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
+            Text("StemStudio Mega 53 Fast • Миксер",style=MaterialTheme.typography.titleLarge)
+            Text(incomingName ?: project?.name ?: "Няма песен", style=MaterialTheme.typography.titleMedium,maxLines=2,overflow=TextOverflow.Ellipsis)
             if(incomingName!=null) Text("Оригинал: "+durationText(incomingMs))
             else if(project!=null) Text("Оригинал: "+durationText(project!!.sourceMs)+" | Писти: "+durationText(project!!.decodedMs))
             Text(status,style=MaterialTheme.typography.bodySmall)
@@ -274,6 +284,14 @@ fun StemStudioScreen() {
                 OutlinedButton(onClick={importStems.launch(arrayOf("application/zip","application/x-zip-compressed","application/octet-stream"))},enabled=!busy&&!playing,modifier=Modifier.weight(1f)){Text("Импорт ZIP")}
                 OutlinedButton(onClick={runCatching{context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,Uri.parse("https://www.mvsep.com/"))) }.onFailure{status="Отвори mvsep.com в браузъра."}},enabled=!busy&&!playing,modifier=Modifier.weight(1f)){Text("MVSep облак")}
             }
+                    OutlinedButton(onClick={showOptions=!showOptions},modifier=Modifier.fillMaxWidth()) {
+                        Text(if(showOptions) "Скрий настройки" else "Настройки • разделяне, темпо, синхрон")
+                    }
+                }
+            }
+            if(showOptions) {
+                item(key="settings") {
+                    Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
             OutlinedButton(onClick={showModes=true},enabled=!busy&&!playing,modifier=Modifier.fillMaxWidth()){Text(when(mode){MegaBatchPlan.Mode.FAST->"Бърз авто";MegaBatchPlan.Mode.THOROUGH->"Подробен авто";MegaBatchPlan.Mode.MANUAL->"Само ръчно избрани"})}
             OutlinedButton(onClick={showManual=true},enabled=!busy&&!playing,modifier=Modifier.fillMaxWidth()){Text(if(manual.isEmpty())"Избери допълнителен инструмент (53)" else "${manual.size} ръчно избрани инструмента")}
             Text("Темпо: "+(speed*100).toInt()+"% (без смяна на тоналността)")
@@ -288,7 +306,20 @@ fun StemStudioScreen() {
                 OutlinedButton(onClick={if(player.position>loopA&&loopA>=0){loopB=player.position;player.loopEnd=loopB}},enabled=playing){Text("B")}
                 OutlinedButton(onClick={loopA=-1;loopB=-1;player.loopStart=-1;player.loopEnd=-1}){Text("Без loop")}
             }
-            LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)){
+                    }
+                }
+            }
+            item(key="transport") {
+                Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                    Text(durationText(playPos.toLong()*1000/44100)+" / "+durationText(if(playing)playDuration.toLong()*1000/44100 else project?.decodedMs ?: -1L))
+            Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                Button(onClick={if(playing)stop() else start(false)},enabled=!busy&&tracks.isNotEmpty(),modifier=Modifier.weight(1f)){Text(if(playing)"Стоп" else "Пусни")}
+                Button(onClick={if(playing)stop() else start(true)},enabled=!busy&&tracks.isNotEmpty(),modifier=Modifier.weight(1f)){Text(if(playing)"Стоп" else "Свири + запис")}
+            }
+                    Text("Инструменти ("+tracks.size+")",style=MaterialTheme.typography.titleLarge)
+                    if(tracks.isEmpty()) Text("Зареди песен или ZIP с готови писти.")
+                }
+            }
                 items(tracks,key={it.file.absolutePath}) { t ->
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(8.dp)){
@@ -310,16 +341,16 @@ fun StemStudioScreen() {
                         }
                     }
                 }
-            }
-            Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                Button(onClick={if(playing)stop() else start(false)},enabled=!busy&&tracks.isNotEmpty(),modifier=Modifier.weight(1f)){Text(if(playing)"Стоп" else "Пусни")}
-                Button(onClick={if(playing)stop() else start(true)},enabled=!busy&&tracks.isNotEmpty(),modifier=Modifier.weight(1f)){Text(if(playing)"Стоп" else "Свири + запис")}
-            }
+            item(key="export") {
+                Column(verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                    Text("Експорт",style=MaterialTheme.typography.titleMedium)
             Row(verticalAlignment=Alignment.CenterVertically){ Text("Формат: "); FilterChip(selected=!compressed,onClick={compressed=false},label={Text("WAV")}); FilterChip(selected=compressed,onClick={compressed=true},label={Text("M4A")}) }
             Row(horizontalArrangement=Arrangement.spacedBy(5.dp)) {
                 OutlinedButton(onClick={exportSelection("mix")},enabled=!busy&&!playing&&tracks.isNotEmpty(),modifier=Modifier.weight(1f)){Text("Микс")}
                 OutlinedButton(onClick={exportSelection("solo")},enabled=!busy&&!playing&&tracks.isNotEmpty(),modifier=Modifier.weight(1f)){Text("Соло")}
                 OutlinedButton(onClick={exportSelection("instrumental")},enabled=!busy&&!playing&&tracks.isNotEmpty(),modifier=Modifier.weight(1f)){Text("Плейбек")}
+            }
+                }
             }
         }
     }

@@ -13,13 +13,13 @@ android {
         minSdk = 26
         targetSdk = 35
         ndk { abiFilters += "arm64-v8a" }
-        versionCode = 6
-        versionName = "0.3.1-mega53-fast"
+        versionCode = 7
+        versionName = "0.3.2-mega53-fast-mixer"
     }
 
     buildTypes {
         getByName("debug") {
-            applicationIdSuffix = ".mega53.fast"
+            applicationIdSuffix = ".mega53.fast.mixer"
         }
     }
 
